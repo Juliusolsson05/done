@@ -251,12 +251,12 @@ async function phone(browser) {
 
     await openRow(/^Settings/, 'Settings')
     await margins('Settings')
-    // A phone's browser: no terminal commands, and the download pane says to
-    // use done in the browser rather than offering the Mac app.
+    // A phone's browser: no terminal commands, and the download pane offers
+    // the App Store app as its button, never the Mac app.
     expect((await page.getByRole('heading', { name: 'Connect an AI agent', exact: true }).count()) === 0, 'a phone browser offers terminal commands')
     expect(
-      (await page.getByText('Use done in the browser', { exact: false }).count()) === 1,
-      'a phone browser is not told to use done in the browser',
+      (await page.getByRole('link', { name: 'Download on the App Store', exact: true }).count()) === 1,
+      'a phone browser is not offered the App Store app',
     )
     expect((await page.getByRole('link', { name: 'Download for Mac', exact: true }).count()) === 0, 'a phone browser is offered Download for Mac')
 
@@ -367,7 +367,7 @@ async function narrowMouse(browser) {
     await page.getByRole('navigation', { name: 'Views' }).getByRole('button', { name: 'Lists', exact: true }).click()
     await page.getByRole('button', { name: /^Settings/ }).click()
     await page.getByRole('heading', { name: 'Settings', exact: true }).first().waitFor()
-    for (const pane of ['Connect an AI agent', 'Desktop app'])
+    for (const pane of ['Connect an AI agent', 'Get the app'])
       expect((await page.getByRole('heading', { name: pane, exact: true }).count()) === 1, `a 700 wide mouse window lost "${pane}"`)
   } finally {
     await context.close()
