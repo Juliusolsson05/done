@@ -72,6 +72,7 @@
         <div class="downloads" id="downloads">
           <a data-get="windows" href="https://github.com/Juliusolsson05/done/releases/latest/download/done-windows-x64-setup.exe">Download for Windows (x64)</a>
           <a data-get="mac" href="https://github.com/Juliusolsson05/done/releases/download/mac/Done.dmg">Download for Mac (Apple silicon)</a>
+          <a data-get="ios" href="https://apps.apple.com/app/id6840237189">Download on the App Store (iPhone and iPad)</a>
           <a data-get="browser" href="{{APP_URL}}/">Open done in your browser</a>
         </div>
       </header>
@@ -123,14 +124,14 @@
       const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && n.maxTouchPoints > 1)
       const os = ios ? 'ios' : hint || (/Android/.test(ua) ? 'android' : /CrOS/.test(ua) ? 'other' : /Windows NT/.test(ua) || /^Win/.test(n.platform) ? 'windows'
         : /Macintosh|Mac OS X/.test(ua) || /^Mac/.test(n.platform) ? 'mac' : /Linux|X11/.test(ua) || /Linux/.test(n.platform) ? 'linux' : 'other')
-      const browser = { primary:'browser', label:'Open done in your browser', also:['mac', 'windows'] }
-      const offer = os === 'windows' && arch !== 'arm' ? { primary:'windows', label:'Download for Windows', also:['mac'] }
-        : os === 'windows' ? { ...browser, note:'There is no build for Windows on ARM yet.', also:['windows', 'mac'] }
-        : os === 'mac' && arch !== 'x86' ? { primary:'mac', label:'Download for Mac', note:'For Macs with Apple silicon.', also:['windows'] }
+      const browser = { primary:'browser', label:'Open done in your browser', also:['mac', 'windows', 'ios'] }
+      const offer = os === 'windows' && arch !== 'arm' ? { primary:'windows', label:'Download for Windows', also:['mac', 'ios'] }
+        : os === 'windows' ? { ...browser, note:'There is no build for Windows on ARM yet.', also:['windows', 'mac', 'ios'] }
+        : os === 'mac' && arch !== 'x86' ? { primary:'mac', label:'Download for Mac', note:'For Macs with Apple silicon.', also:['windows', 'ios'] }
         : os === 'mac' ? { ...browser, note:'The Mac app needs Apple silicon, and this Mac has an Intel chip.', also:['mac', 'windows'] }
-        : os === 'ios' ? { ...browser, label:'Use done in the browser' }
+        : os === 'ios' ? { primary:'ios', label:'Download on the App Store', note:'For iPhone and iPad.', also:['mac', 'windows'] }
         : browser
-      const name = { windows:'Windows (x64)', mac:'Mac (Apple silicon)' }
+      const name = { windows:'Windows (x64)', mac:'Mac (Apple silicon)', ios:'iPhone and iPad' }
       const a = (href, text, className) => Object.assign(document.createElement('a'), { href, textContent:text, className:className || '' })
       const line = (...parts) => { const p = document.createElement('p'); p.className = 'small'; p.append(...parts); return p }
       const also = line('Also for ')

@@ -23,4 +23,15 @@ Issue #136. done 1.0 (build 396) went live on the App Store on 29 Nov 2026: http
 
 ## Verified / not verified
 
-Filled in before the PR.
+Verified, 29 Nov:
+- The public listing answers at the address used, and Apple's lookup reports version 1.0, free, iOS 16.4 or later.
+- `npm run typecheck`, `npm test` (848 pass), `npm run build`.
+- `ui/checks/touch-sizes.cjs` passes against the built UI, including the phone browser's Settings.
+- The landing page loaded in Chrome as an iPhone, a Mac and an Android phone: the iPhone gets the App Store button with Mac and Windows underneath; the Mac and the Android phone list "iPhone and iPad" under "Also for".
+
+Not verified:
+- A real iPhone or iPad opening the link (it should open the App Store app).
+- An iPad asking for the desktop site. Chrome's emulation reports one touch point, so the page took it for a Mac; the detection rule itself is unchanged here.
+- The Rust server was not rebuilt locally; the landing page was read from `feedback.html` directly.
+
+Also changed: the phone check's wording for the pane, now "Get the app" (it was "Desktop app").

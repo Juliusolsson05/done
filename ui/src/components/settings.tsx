@@ -10,7 +10,7 @@ import { Switch } from '@/components/ui/switch'
 import { ViewHeader } from '@/components/list-view'
 import { useAccount } from '@/components/sign-in'
 import { WorkspacePage, WorkspacesPane } from '@/components/workspaces-settings'
-import { canSignIn, canSignInWithApple, isDesktop, isIosApp, MAC_DOWNLOAD, WINDOWS_DOWNLOAD, needsAppleVerification, openLink, REMOTE_MCP, restart, signIn, signInWithApple, signInWithReviewPassword, waitingHere } from '@/lib/backend'
+import { canSignIn, canSignInWithApple, isDesktop, isIosApp, IOS_DOWNLOAD, MAC_DOWNLOAD, WINDOWS_DOWNLOAD, needsAppleVerification, openLink, REMOTE_MCP, restart, signIn, signInWithApple, signInWithReviewPassword, waitingHere } from '@/lib/backend'
 import { deletionWarning, signOutQuestion, waitingMessage, type Held } from '@/lib/account-switch'
 import { deleteAccountHere, prepareToLeave, signOutChecked } from '@/lib/leave'
 import { useApp } from '@/lib/app-context'
@@ -238,9 +238,10 @@ const onIos = isIosApp
 const DOWNLOAD: Record<Download, { href: string; name: string }> = {
   windows: { href: WINDOWS_DOWNLOAD, name: 'Windows (x64)' },
   mac: { href: MAC_DOWNLOAD, name: 'Mac (Apple silicon)' },
+  ios: { href: IOS_DOWNLOAD, name: 'iPhone and iPad' },
 }
 
-// One button for the computer this is, the others as small links. Which
+// One button for the device this is, the others as small links. Which
 // computer is read in the page only (lib/platform.ts); nothing is sent.
 function DesktopDownloads() {
   const [platform, setPlatform] = useState(currentPlatform)
@@ -248,9 +249,11 @@ function DesktopDownloads() {
   const offer = downloadOffer(platform)
   return (
     <>
-      <p className="text-muted-foreground">The desktop app keeps your tasks on the computer and works offline.</p>
+      <p className="text-muted-foreground">
+        {offer.primary === 'ios' ? 'The app keeps your tasks on the device and works offline.' : 'The desktop app keeps your tasks on the computer and works offline.'}
+      </p>
       {offer.primary === 'browser' ? (
-        <p>{platform.os === 'ios' ? 'Use done in the browser: it is what you are using now.' : 'done works right here in your browser.'}</p>
+        <p>done works right here in your browser.</p>
       ) : (
         <Button asChild size="sm" className="self-start">
           <a href={DOWNLOAD[offer.primary].href}>{offer.label}</a>
@@ -334,7 +337,7 @@ export function Settings() {
         )}
 
         {!isDesktop && (
-          <Pane title="Desktop app">
+          <Pane title="Get the app">
             <DesktopDownloads />
           </Pane>
         )}

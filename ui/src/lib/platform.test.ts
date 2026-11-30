@@ -60,19 +60,22 @@ describe('detectPlatform', () => {
 
 describe('downloadOffer', () => {
   it('offers the installer to Windows, unless the PC says it is ARM', () => {
-    expect(downloadOffer({ os: 'windows' })).toEqual({ primary: 'windows', label: 'Download for Windows', also: ['mac'] })
-    expect(downloadOffer({ os: 'windows', arch: 'arm' })).toMatchObject({ primary: 'browser', note: 'There is no build for Windows on ARM yet.', also: ['windows', 'mac'] })
+    expect(downloadOffer({ os: 'windows' })).toEqual({ primary: 'windows', label: 'Download for Windows', also: ['mac', 'ios'] })
+    expect(downloadOffer({ os: 'windows', arch: 'arm' })).toMatchObject({ primary: 'browser', note: 'There is no build for Windows on ARM yet.', also: ['windows', 'mac', 'ios'] })
   })
 
   it('offers the Mac app with its chip said, unless the Mac says it is Intel', () => {
-    expect(downloadOffer({ os: 'mac' })).toEqual({ primary: 'mac', label: 'Download for Mac', note: 'For Macs with Apple silicon.', also: ['windows'] })
-    expect(downloadOffer({ os: 'mac', arch: 'x86' })).toMatchObject({ primary: 'browser', also: ['mac', 'windows'] })
+    expect(downloadOffer({ os: 'mac' })).toEqual({ primary: 'mac', label: 'Download for Mac', note: 'For Macs with Apple silicon.', also: ['windows', 'ios'] })
+    expect(downloadOffer({ os: 'mac', arch: 'x86' })).toMatchObject({ primary: 'browser', also: ['mac', 'windows', 'ios'] })
   })
 
-  it('offers the browser to phones and everything else, with the downloads underneath', () => {
-    expect(downloadOffer({ os: 'ios' })).toEqual({ primary: 'browser', label: 'Use done in the browser', also: ['mac', 'windows'] })
+  it('offers the App Store to an iPhone or iPad, with the desktop downloads underneath', () => {
+    expect(downloadOffer({ os: 'ios' })).toEqual({ primary: 'ios', label: 'Download on the App Store', note: 'For iPhone and iPad.', also: ['mac', 'windows'] })
+  })
+
+  it('offers the browser to everything else, and still says the phone app exists', () => {
     for (const os of ['android', 'linux', 'other'] as const) {
-      expect(downloadOffer({ os })).toEqual({ primary: 'browser', label: 'Open done in your browser', also: ['mac', 'windows'] })
+      expect(downloadOffer({ os })).toEqual({ primary: 'browser', label: 'Open done in your browser', also: ['mac', 'windows', 'ios'] })
     }
   })
 })
