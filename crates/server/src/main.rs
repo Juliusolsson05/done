@@ -221,6 +221,21 @@ struct MoveProject {
     space: i64,
 }
 
+#[derive(Deserialize)]
+struct Access {
+    space: i64,
+    account: String,
+    project: i64,
+    on: bool,
+}
+
+#[derive(Deserialize)]
+struct Role {
+    space: i64,
+    account: String,
+    role: String,
+}
+
 const OK: fn(()) -> serde_json::Value = |()| serde_json::json!({});
 
 async fn create_workspace(State(cloud): State<Cloud>, me: Me, Json(q): Json<Named>) -> Response {
@@ -268,6 +283,14 @@ async fn leave(State(cloud): State<Cloud>, me: Me, Json(q): Json<Space>) -> Resp
 
 async fn move_project(State(cloud): State<Cloud>, me: Me, Json(q): Json<MoveProject>) -> Response {
     done(cloud.db.move_project(&me, q.project, q.space).await.map(OK))
+}
+
+async fn set_access(State(cloud): State<Cloud>, me: Me, Json(q): Json<Access>) -> Response {
+    done(cloud.db.set_access(&me, q.space, &q.account, q.project, q.on).await.map(OK))
+}
+
+async fn set_role(State(cloud): State<Cloud>, me: Me, Json(q): Json<Role>) -> Response {
+    done(cloud.db.set_role(&me, q.space, &q.account, &q.role).await.map(OK))
 }
 
 #[derive(Deserialize)]
@@ -379,6 +402,8 @@ fn cloud(cloud: Cloud) -> Router {
         .route("/api/workspaces/revoke", post(revoke))
         .route("/api/workspaces/remove", post(remove_member))
         .route("/api/workspaces/leave", post(leave))
+        .route("/api/workspaces/access", post(set_access))
+        .route("/api/workspaces/role", post(set_role))
         .route("/api/invites/accept", post(accept))
         .route("/api/invites/decline", post(decline))
         .route("/api/projects/move", post(move_project))

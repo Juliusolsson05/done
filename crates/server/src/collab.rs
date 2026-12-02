@@ -682,8 +682,14 @@ mod tests {
         let space = db.create_workspace(&julius, "Hop").await.unwrap();
         let made = db.invite(&julius, space, "geart@hop.dev", "").await.unwrap();
         db.accept(&geart, Some(made.invite), None).await.unwrap();
+        // In a project of Hop's that Geart was given: a member sees no note outside one.
+        let project = crate::pg::fresh_id();
+        db.sync(&julius, done_core::Change { projects: vec![done_core::Project { id: project, name: "Plans".into(), color: 1, space_id: Some(space), sprint: None }], ..Default::default() })
+            .await
+            .unwrap();
+        db.set_access(&julius, space, &geart.id, project, true).await.unwrap();
         let note = db
-            .save_note(&julius, SaveNote { id: None, text: text.into(), updated_at: 1, project_id: None, folder: None, space_id: Some(space) })
+            .save_note(&julius, SaveNote { id: None, text: text.into(), updated_at: 1, project_id: Some(project), folder: None, space_id: Some(space) })
             .await
             .unwrap()
             .id;

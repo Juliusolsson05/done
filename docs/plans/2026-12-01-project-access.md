@@ -2,7 +2,7 @@
 
 Refs #138.
 Branch `feat/project-access` · Worktree `../done-wt/project-access` · Base `origin/main` @ 47d6c7e (2026-12-01)
-Status: building.
+Status: built; in review.
 
 ## Outcome
 
@@ -45,4 +45,9 @@ UI: `team.ts` helpers for "who can see this project" with tests.
 
 ## Verified
 
-- (filled in as built)
+- `cargo test -p done-core -p done-mcp -p done-server` (Postgres): 72 server tests pass, among them three new ones: `a_member_sees_only_the_projects_given_and_loses_them_when_taken`, `a_member_s_own_project_is_theirs_and_an_owner_sees_everything`, `members_before_project_access_start_with_nothing_and_their_devices_let_go` (the upgrade, run on a database from before).
+- Eleven older tests assumed every member sees every project; each now gives Geart the project first (`give`), so it still tests what it was written for. One changed on purpose: a member taking a workspace task out of its project now keeps it in the project (decision 5).
+- UI: typecheck, 851 tests (new: `seesProject`, `projectOfTask`, `accessLabel`, the move dialog's wording), build. `cargo check -p done-app`.
+- Ruling: a member's project made and used in the same sync counts as theirs at once (found by the tests: the task was refused) — cost if wrong: none.
+- Ruling: a workspace may have several owners; an owner may leave while another owner stays — needed for "make Geart admin" — cost if wrong: an owner can leave a workspace they started.
+- Not verified in a browser or the apps yet.

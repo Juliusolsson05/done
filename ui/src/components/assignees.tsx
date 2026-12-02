@@ -11,7 +11,7 @@ import { useApp } from '@/lib/app-context'
 import { play } from '@/lib/sounds'
 import { matchesQuery } from '@/lib/search'
 import { setAssignees, toggleAssignee, type Task } from '@/lib/tasks'
-import { firstName, namesOf, spaceOfTask, workspaceOf, type Member, type Space } from '@/lib/team'
+import { firstName, namesOf, projectOfTask, seesProject, spaceOfTask, workspaceOf, type Member, type Space } from '@/lib/team'
 import { cn } from '@/lib/utils'
 
 // The workspace a task is in, and the members on it, in the order they were put on.
@@ -36,10 +36,12 @@ export function TaskFaces({ task, ring }: { task: Task; ring?: string }) {
 
 // Members with a check each, and Nobody. Each tap saves, and can be undone.
 function MemberChecks({ task, space, query = '', big = false }: { task: Task; space: Space; query?: string; big?: boolean }) {
-  const { me, update } = useApp()
+  const { me, update, data } = useApp()
   const on = task.assignees ?? []
-  // Matched as everything else is: every word, case and accents ignored.
-  const members = space.members.filter((m) => matchesQuery(`${m.name}\n${m.email}`, query))
+  // Only people who may see the task; matched as everything else is: every
+  // word, case and accents ignored.
+  const project = projectOfTask(task, data)
+  const members = space.members.filter((m) => seesProject(m, project) && matchesQuery(`${m.name}\n${m.email}`, query))
   const row = cn('flex w-full items-center gap-2.5 rounded-md px-2 text-left hover:bg-accent', big ? 'min-h-11 text-body' : 'h-8 text-sm')
   return (
     <div className="flex flex-col">

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Project, Task } from '@/lib/tasks'
 import {
+  accessLabel,
   defaultProjectFor,
   forMe,
   handleOf,
@@ -8,6 +9,8 @@ import {
   inScope,
   isPersonal,
   namesOf,
+  projectOfTask,
+  seesProject,
   shownFor,
   spaceOfTask,
   tintOf,
@@ -129,3 +132,34 @@ describe('people', () => {
     expect(unread(team)).toBe(1)
   })
 })
+
+describe('project access', () => {
+  const owner = { role: 'owner' as const, projects: null }
+  const given = { role: 'member' as const, projects: [5] }
+  const none = { role: 'member' as const, projects: [] }
+
+  it('lets owners see every project and members only the ones they were given', () => {
+    expect([seesProject(owner, 5), seesProject(owner, 6), seesProject(owner, null)]).toEqual([true, true, true])
+    expect([seesProject(given, 5), seesProject(given, 6), seesProject(given, null)]).toEqual([true, false, false])
+    expect(seesProject(none, 5)).toBe(false)
+  })
+
+  it('reads a subtask with no project of its own as in its task\'s project', () => {
+    const tasks = [
+      { id: 1, projectId: 5, parentId: null },
+      { id: 2, projectId: null, parentId: 1 },
+      { id: 3, projectId: null, parentId: null },
+    ] as Task[]
+    expect(tasks.map((t) => projectOfTask(t, { tasks }))).toEqual([5, 5, null])
+  })
+
+  it('never calls a member\'s list "all", since new projects are not theirs until given', () => {
+    expect([accessLabel(owner), accessLabel(none), accessLabel(given), accessLabel({ role: 'member', projects: [1, 2] })]).toEqual([
+      'All projects',
+      'No projects',
+      '1 project',
+      '2 projects',
+    ])
+  })
+})
+
