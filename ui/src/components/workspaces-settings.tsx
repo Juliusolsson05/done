@@ -2,7 +2,7 @@
 // the invites waiting, its projects, and leaving or deleting it). Everything
 // here is done on the server; the window catches up after each step.
 import { useState, type ReactNode } from 'react'
-import { ChevronRightIcon, EllipsisIcon, FolderInputIcon, LinkIcon, MailIcon, PlusIcon } from 'lucide-react'
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, EllipsisIcon, FolderInputIcon, LinkIcon, MailIcon, PlusIcon } from 'lucide-react'
 import { Avatar } from '@/components/avatars'
 import { ProjectDot } from '@/components/marks'
 import { Button } from '@/components/ui/button'
@@ -13,7 +13,7 @@ import { canSignIn, isDesktop, workspaceCalls } from '@/lib/backend'
 import { useApp } from '@/lib/app-context'
 import { askMove } from '@/lib/move-store'
 import { play } from '@/lib/sounds'
-import { workspaces, type Space } from '@/lib/team'
+import { accessLabel, firstName, workspaces, type Member, type Space } from '@/lib/team'
 import { looksLikeEmail, openTaskCount, ownProjects } from '@/lib/workspace-view'
 import { cn } from '@/lib/utils'
 
@@ -136,9 +136,12 @@ export function SpaceMark({ space, className }: { space: Pick<Space, 'name'>; cl
   )
 }
 
-function MemberMenu({ space, id, name }: { space: Space; id: string; name: string }) {
+function MemberMenu({ space, member }: { space: Space; member: Member }) {
   const { teamAct } = useApp()
   const [open, setOpen] = useState(false)
+  const { id } = member
+  const name = member.name || member.email
+  const owner = member.role === 'owner'
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -147,6 +150,24 @@ function MemberMenu({ space, id, name }: { space: Space; id: string; name: strin
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-60 p-1">
+        <Button
+          variant="ghost"
+          className="w-full justify-start"
+          onClick={async () => {
+            setOpen(false)
+            await teamAct(
+              () => workspaceCalls.setRole(space.id, id, owner ? 'member' : 'owner'),
+              owner ? `${name} is a member now` : `${name} is an owner now`,
+            )
+          }}
+        >
+          {owner ? 'Make member' : 'Make owner'}
+        </Button>
+        <p className="px-3 pb-2 text-xs text-muted-foreground">
+          {owner
+            ? 'They see only the projects you give them.'
+            : 'They see every project, choose who sees what, and can invite and remove people.'}
+        </p>
         <Button
           variant="ghost"
           className="w-full justify-start text-destructive hover:text-destructive"
@@ -158,6 +179,52 @@ function MemberMenu({ space, id, name }: { space: Space; id: string; name: strin
           Remove from {space.name}
         </Button>
         <p className="px-3 pb-2 text-xs text-muted-foreground">They lose access at once and are taken off its tasks.</p>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+// What a member may see, and for an owner, the projects to give or take.
+function Access({ space, member, canChange }: { space: Space; member: Member; canChange: boolean }) {
+  const { data, teamAct } = useApp()
+  const label = accessLabel(member)
+  if (!canChange || member.role === 'owner') return <span className="text-sm text-muted-foreground">{label}</span>
+  const given = member.projects ?? []
+  const projects = data.projects.filter((p) => p.spaceId === space.id)
+  const who = firstName(member.name) || member.email
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button variant="ghost" size="sm" className={cn('text-muted-foreground', given.length === 0 && 'text-foreground')}>
+          {label}
+          <ChevronDownIcon />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-64 p-1">
+        <p className="px-2 pt-1.5 pb-2 text-xs text-muted-foreground">Projects {who} can see and change</p>
+        {projects.length === 0 && <p className="px-2 pb-2 text-sm text-muted-foreground">No projects here yet.</p>}
+        {projects.map((p) => {
+          const on = given.includes(p.id)
+          return (
+            <button
+              key={p.id}
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={on}
+              className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-sm hover:bg-accent"
+              onClick={() =>
+                void teamAct(
+                  () => workspaceCalls.setAccess(space.id, member.id, p.id, !on),
+                  on ? `${who} no longer sees ${p.name}` : `${who} can see ${p.name}`,
+                )
+              }
+            >
+              <ProjectDot id={p.id} />
+              <span className="min-w-0 flex-1 truncate">{p.name}</span>
+              {on && <CheckIcon className="size-4" />}
+            </button>
+          )
+        })}
       </PopoverContent>
     </Popover>
   )
@@ -405,8 +472,9 @@ export function WorkspacePage({ id, onBack }: { id: number; onBack: () => void }
                   </div>
                   <div className="truncate text-xs text-muted-foreground">{m.email}</div>
                 </div>
-                <span className="text-sm text-muted-foreground">{m.role === 'owner' ? 'Owner' : 'Member'}</span>
-                {owner && m.id !== me ? <MemberMenu space={space} id={m.id} name={m.name || m.email} /> : <span className="size-8" />}
+                {space.kind === 'workspace' && <Access space={space} member={m} canChange={owner} />}
+                <span className="w-16 text-right text-sm text-muted-foreground">{m.role === 'owner' ? 'Owner' : 'Member'}</span>
+                {owner && m.id !== me ? <MemberMenu space={space} member={m} /> : <span className="size-8" />}
               </div>
             ))}
             <Waiting space={space} />
@@ -415,7 +483,9 @@ export function WorkspacePage({ id, onBack }: { id: number; onBack: () => void }
 
         <Section title="Projects">
           {projects.length === 0 && (
-            <p className="text-muted-foreground">No projects here yet. Move one of yours in, and everyone here can work on it.</p>
+            <p className="text-muted-foreground">
+              No projects here yet. Move one of yours in. Owners see every project; members see the ones they are given.
+            </p>
           )}
           {projects.length > 0 && (
             <div className={ROWS}>
@@ -444,6 +514,14 @@ export function WorkspacePage({ id, onBack }: { id: number; onBack: () => void }
           <MoveHere space={space} />
         </Section>
 
+        {owner && space.members.filter((m) => m.role === 'owner').length > 1 && (
+          <Section title={`Leave ${space.name}`}>
+            <p className="text-muted-foreground">Another owner keeps running it. You lose access to its projects and notes on every device.</p>
+            <Button variant="ghost" size="sm" className="-ml-3 self-start text-destructive hover:text-destructive" onClick={() => setLeaving(true)}>
+              Leave {space.name}…
+            </Button>
+          </Section>
+        )}
         {owner ? (
           <Section title={`Delete ${space.name}`}>
             <p className="text-muted-foreground">Removes its projects, tasks and notes for every member.</p>

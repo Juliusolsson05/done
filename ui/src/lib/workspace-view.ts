@@ -1,7 +1,7 @@
 // What the Workspaces settings, the move dialog and the bell say. Plain data
 // in, words out; the components only draw them.
 import type { Data } from '@/lib/tasks'
-import { firstName, isPersonal, namesOf, workspaceOf, type Member, type Notice, type Team } from '@/lib/team'
+import { firstName, isPersonal, namesOf, seesProject, workspaceOf, type Member, type Notice, type Team } from '@/lib/team'
 
 // Invites first (they wait for an answer), then the rest; newest first in each.
 export function sortNotices(notices: Notice[]): Notice[] {
@@ -66,20 +66,24 @@ export function moveWords(data: Pick<Data, 'projects' | 'tasks'>, team: Team, pr
   const target = workspaceOf(to, team)
   const source = workspaceOf(p.spaceId, team)
   if (target) {
-    const others = target.members.filter((m) => m.id !== me)
-    const who = others.length ? namesOf(others.map((m) => firstName(m.name) || m.email)) : 'Everyone you invite'
+    // Owners see every project; members only once they are given it.
+    const owners = target.members.filter((m) => m.id !== me && m.role === 'owner')
+    const members = target.members.some((m) => m.id !== me && m.role !== 'owner')
+    const who = owners.length ? `${namesOf(owners.map((m) => firstName(m.name) || m.email))} will see and change it` : 'Only you will see it'
+    const later = members ? ` Members see it once it is shared with them on ${target.name}’s page.` : ''
     return {
       title: `Move “${p.name}” to ${target.name}?`,
-      body: `${who} will see and change it, with its ${tasks} and its notes. Your time sheet stays yours.`,
-      people: target.members,
+      body: `${who}, with its ${tasks} and its notes. Your time sheet stays yours.${later}`,
+      people: target.members.filter((m) => m.id === me || m.role === 'owner'),
       action: `Move to ${target.name}`,
     }
   }
-  const leaving = (source?.members ?? []).filter((m) => m.id !== me)
+  // Who loses it: whoever may see it there now.
+  const leaving = (source?.members ?? []).filter((m) => m.id !== me && seesProject(m, project))
   const who = leaving.length ? namesOf(leaving.map((m) => firstName(m.name) || m.email)) : 'Nobody else'
   return {
     title: `Move “${p.name}” to your own space?`,
-    body: `${who} ${leaving.length === 1 ? 'loses' : 'lose'} access to it, its ${tasks} and its notes. Anyone assigned is taken off. You can move it back any time.`,
+    body: `${who} ${leaving.length <= 1 ? 'loses' : 'lose'} access to it, its ${tasks} and its notes. Anyone assigned is taken off. You can move it back any time.`,
     people: leaving,
     action: 'Move to my space',
   }

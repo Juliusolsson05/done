@@ -10,6 +10,9 @@ export interface Member {
   email: string
   picture: string
   role: 'owner' | 'member'
+  // The workspace projects a member may see (as far as you may see them
+  // yourself). Owners see every one: null, or absent.
+  projects?: number[] | null
 }
 
 export interface Invite {
@@ -158,3 +161,25 @@ export function defaultProjectFor(scope: Scope, projects: Project[]): number | n
 
 // The space a new project or note is made in: the workspace being looked at, else one's own.
 export const spaceForNew = (scope: Scope): number | null => (typeof scope === 'number' ? scope : null)
+
+// Whether a workspace member may see a project: owners every one, members
+// the ones they were given. Outside any project, owners only.
+export const seesProject = (m: Pick<Member, 'role' | 'projects'>, project: number | null | undefined): boolean =>
+  m.role === 'owner' || m.projects == null || (project != null && m.projects.includes(project))
+
+// A task's project as access reads it: its own, else its task's.
+export function projectOfTask(task: Task, data: Pick<Data, 'tasks'>): number | null {
+  if (task.projectId != null) return task.projectId
+  const parent = task.parentId != null ? data.tasks.find((t) => t.id === task.parentId) : undefined
+  return parent?.projectId ?? null
+}
+
+// What a member's row says about what they may see.
+// A member given every project today still sees only those: a new one is
+// not theirs until given, so it is never called "all".
+export function accessLabel(m: Pick<Member, 'role' | 'projects'>): string {
+  if (m.role === 'owner' || m.projects == null) return 'All projects'
+  const n = m.projects.length
+  return n === 0 ? 'No projects' : n === 1 ? '1 project' : `${n} projects`
+}
+

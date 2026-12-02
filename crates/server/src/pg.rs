@@ -27,7 +27,7 @@ use done_core::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_postgres::NoTls;
 
@@ -107,6 +107,20 @@ CREATE TABLE IF NOT EXISTS member (
   space_id BIGINT NOT NULL REFERENCES space(id) ON DELETE CASCADE, account_id TEXT NOT NULL, role TEXT NOT NULL,
   joined BIGINT NOT NULL, PRIMARY KEY (space_id, account_id));
 CREATE INDEX IF NOT EXISTS member_account ON member (account_id);
+DO $$ BEGIN
+  -- Project access arrived: members (not owners) start with no projects, and
+  -- their devices drop the workspace and read it again (see `exchange`).
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'member' AND column_name = 'access_seq') THEN
+    ALTER TABLE member ADD COLUMN access_seq BIGINT NOT NULL DEFAULT 0;
+    UPDATE space SET next_seq = next_seq + 1 WHERE kind = 'workspace' AND id IN (SELECT space_id FROM member WHERE role = 'member');
+    UPDATE member m SET access_seq = s.next_seq FROM space s WHERE s.id = m.space_id AND s.kind = 'workspace' AND m.role = 'member';
+  END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS project_access (
+  space_id BIGINT NOT NULL REFERENCES space(id) ON DELETE CASCADE, project_id BIGINT NOT NULL, account_id TEXT NOT NULL,
+  PRIMARY KEY (project_id, account_id));
+CREATE INDEX IF NOT EXISTS project_access_member ON project_access (space_id, account_id);
 CREATE TABLE IF NOT EXISTS invite (
   id BIGINT PRIMARY KEY, space_id BIGINT NOT NULL REFERENCES space(id) ON DELETE CASCADE, email TEXT NOT NULL,
   invited_by TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires BIGINT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
@@ -178,7 +192,34 @@ struct In {
     id: i64,
     kind: String,
     role: String,
+    /// The projects they may see: every one (None) in their own space and
+    /// as a workspace's owner; as a member, the ones they were given.
+    sees: Option<HashSet<i64>>,
+    /// The space's counter when what they may see last changed.
+    access_seq: i64,
 }
+
+impl In {
+    /// Whether they may see a row in this space that is in `project` (a
+    /// task's own project, else its task's). Outside any project: owners only.
+    fn sees(&self, project: Option<i64>) -> bool {
+        match &self.sees {
+            None => true,
+            Some(given) => project.is_some_and(|p| given.contains(&p)),
+        }
+    }
+}
+
+/// What someone may read, for a query: the spaces they see whole, and the
+/// projects they were given in the others.
+fn reach(spaces: &[In]) -> (Vec<i64>, Vec<i64>) {
+    let whole = spaces.iter().filter(|s| s.sees.is_none()).map(|s| s.id).collect();
+    let given = spaces.iter().filter_map(|s| s.sees.as_ref()).flatten().copied().collect();
+    (whole, given)
+}
+
+/// A task's project as access reads it: its own, else its task's.
+const TASK_PROJECT: &str = "coalesce(project_id, (SELECT p.project_id FROM task p WHERE p.id = task.parent_id))";
 
 pub struct Db {
     pool: Pool,
@@ -266,11 +307,23 @@ async fn account_write<'a>(client: &'a mut Client, me: &Me) -> Result<Transactio
 async fn spaces_of(tx: &impl GenericClient, account: &str) -> Result<Vec<In>, Fail> {
     let rows = tx
         .query(
-            "SELECT s.id, s.kind, m.role FROM member m JOIN space s ON s.id = m.space_id WHERE m.account_id = $1 ORDER BY s.kind DESC, s.created, s.id",
+            "SELECT s.id, s.kind, m.role, m.access_seq,
+               CASE WHEN s.kind = 'workspace' AND m.role <> 'owner' THEN
+                 coalesce((SELECT array_agg(a.project_id) FROM project_access a WHERE a.space_id = s.id AND a.account_id = m.account_id), '{}') END
+             FROM member m JOIN space s ON s.id = m.space_id WHERE m.account_id = $1 ORDER BY s.kind DESC, s.created, s.id",
             &[&account],
         )
         .await?;
-    Ok(rows.iter().map(|r| In { id: r.get(0), kind: r.get(1), role: r.get(2) }).collect())
+    Ok(rows
+        .iter()
+        .map(|r| In {
+            id: r.get(0),
+            kind: r.get(1),
+            role: r.get(2),
+            access_seq: r.get(3),
+            sees: r.get::<_, Option<Vec<i64>>>(4).map(|v| v.into_iter().collect()),
+        })
+        .collect())
 }
 
 /// Every space this person is in, locked in one order so two writers never
@@ -368,6 +421,15 @@ async fn rehome_note(tx: &Transaction<'_>, id: i64, from: i64, to: i64, at: i64)
 async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i64, refused: &mut Vec<Refused>) -> Result<usize, Fail> {
     let member: HashMap<i64, &In> = spaces.iter().map(|s| (s.id, s)).collect();
     let is_in = |space: i64| member.contains_key(&space);
+    // Projects a member makes in this write are theirs at once, so a task
+    // sent with its new project lands.
+    let made: std::sync::Mutex<HashSet<i64>> = Default::default();
+    // In the space, and may see that project there (see `In::sees`).
+    let sees = |space: i64, project: Option<i64>| {
+        member.get(&space).is_some_and(|s| s.sees(project) || project.is_some_and(|p| s.sees.is_some() && made.lock().unwrap().contains(&p)))
+    };
+    // A member (not an owner) of this workspace: sees only what they were given.
+    let limited = |space: i64| member.get(&space).is_some_and(|s| s.sees.is_some());
     let stamp = |changed: i64| if changed > now + AHEAD { now } else { changed };
     let mut applied = 0;
 
@@ -387,7 +449,7 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
         match here {
             Some(r) => {
                 let (space, at): (i64, i64) = (r.get(0), r.get(1));
-                if !is_in(space) {
+                if !sees(space, Some(p.id)) {
                     refuse("project", p.id);
                     continue;
                 }
@@ -420,6 +482,15 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
                     &[&p.id, &space, &p.name.trim(), &p.color, &changed, &seq, &sprint],
                 )
                 .await?;
+                // A member's new project in a workspace is theirs to see.
+                if limited(space) {
+                    made.lock().unwrap().insert(p.id);
+                    tx.execute(
+                        "INSERT INTO project_access (space_id, project_id, account_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                        &[&space, &p.id, &me.id],
+                    )
+                    .await?;
+                }
                 tx.execute("DELETE FROM tombstone WHERE kind = 'project' AND id = $1 AND space_id = $2", &[&p.id, &space]).await?;
             }
         }
@@ -431,11 +502,14 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
         if check(t).is_err() {
             continue;
         }
-        let here = tx.query_opt("SELECT space_id, changed, goal_day, goal_by, project_id, parent_id FROM task WHERE id = $1", &[&t.id]).await?;
+        let here = tx
+            .query_opt(&format!("SELECT space_id, changed, goal_day, goal_by, project_id, parent_id, {TASK_PROJECT} FROM task WHERE id = $1"), &[&t.id])
+            .await?;
         let kept: Option<(Option<i64>, Option<i64>)> = here.as_ref().map(|r| (r.get(4), r.get(5)));
+        let kept_shown: Option<i64> = here.as_ref().and_then(|r| r.get(6));
         let here: Option<(i64, i64, Option<String>, Option<String>)> = here.map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)));
         if let Some((space, at, _, _)) = &here {
-            if !is_in(*space) {
+            if !sees(*space, kept_shown) {
                 refuse("task", t.id);
                 continue;
             }
@@ -450,11 +524,13 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
         let mut project_id = t.project_id;
         let mut parent_id = t.parent_id.filter(|p| *p != t.id);
         let mut target = None;
+        let mut parent_shown = None;
         if let Some(parent) = parent_id {
-            match tx.query_opt("SELECT space_id, project_id FROM task WHERE id = $1", &[&parent]).await? {
+            match tx.query_opt(&format!("SELECT space_id, project_id, {TASK_PROJECT} FROM task WHERE id = $1"), &[&parent]).await? {
                 Some(r) => {
                     let space: i64 = r.get(0);
-                    if !is_in(space) {
+                    parent_shown = r.get(2);
+                    if !sees(space, parent_shown) {
                         refuse("task", t.id);
                         continue;
                     }
@@ -473,7 +549,7 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
             match tx.query_opt("SELECT space_id FROM project WHERE id = $1", &[&project]).await? {
                 Some(r) => {
                     let space: i64 = r.get(0);
-                    if !is_in(space) {
+                    if !sees(space, Some(project)) {
                         refuse("task", t.id);
                         continue;
                     }
@@ -495,6 +571,20 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
                 target = *from;
                 project_id = was_project;
                 parent_id = was_parent;
+            }
+        }
+        // A member cannot put a task where they would no longer see it (out
+        // of every project): it keeps the project it had.
+        if limited(target) && !sees(target, project_id.or(parent_id.and(parent_shown))) {
+            match (&here, kept) {
+                (Some((from, ..)), Some((was_project, was_parent))) if *from == target => {
+                    project_id = was_project;
+                    parent_id = was_parent;
+                }
+                _ => {
+                    refuse("task", t.id);
+                    continue;
+                }
             }
         }
         // What is stored differs from what was sent: stamped one later, so
@@ -583,7 +673,7 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
         let kept_project: Option<i64> = here.as_ref().and_then(|r| r.get(2));
         let here: Option<(i64, i64)> = here.map(|r| (r.get(0), r.get(1)));
         if let Some((space, at)) = here {
-            if !is_in(space) {
+            if !sees(space, kept_project) {
                 refuse("note", n.id);
                 continue;
             }
@@ -599,7 +689,7 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
             match tx.query_opt("SELECT space_id FROM project WHERE id = $1", &[&project]).await? {
                 Some(r) => {
                     let space: i64 = r.get(0);
-                    if !is_in(space) {
+                    if !sees(space, Some(project)) {
                         refuse("note", n.id);
                         continue;
                     }
@@ -608,13 +698,24 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
                 None => project_id = None,
             }
         }
-        let wished = n.space_id.filter(|s| is_in(*s));
+        // Outside any project, a workspace note is its owners' only.
+        let wished = n.space_id.filter(|s| sees(*s, None));
         let mut target = target.or(here.map(|h| h.0)).or(wished).unwrap_or(me.personal);
         // Out of a workspace is its owner's call, as for tasks.
         if let Some((from, _)) = here {
             if from != target && member.get(&from).is_some_and(|s| s.kind == "workspace" && s.role != "owner") {
                 target = from;
                 project_id = kept_project;
+            }
+        }
+        // As for tasks: a member keeps a note in a project they see.
+        if limited(target) && !sees(target, project_id) {
+            match here {
+                Some((from, _)) if from == target => project_id = kept_project,
+                _ => {
+                    refuse("note", n.id);
+                    continue;
+                }
             }
         }
         let moving = here.is_some_and(|h| h.0 != target);
@@ -685,15 +786,22 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
 
     for Stamped { row: a, changed } in &rows.assignees {
         let changed = stamp(*changed);
-        let Some(task) = tx.query_opt("SELECT space_id FROM task WHERE id = $1", &[&a.task_id]).await? else { continue };
+        let Some(task) = tx.query_opt(&format!("SELECT space_id, {TASK_PROJECT} FROM task WHERE id = $1"), &[&a.task_id]).await? else { continue };
         let space: i64 = task.get(0);
-        // Only on a workspace's tasks, and only someone in it.
+        let shown: Option<i64> = task.get(1);
+        // Only on a workspace's tasks, and only someone in it who sees the task.
         let Some(inside) = member.get(&space) else { continue };
-        if inside.kind != "workspace" {
+        if inside.kind != "workspace" || !sees(space, shown) {
             continue;
         }
-        let theirs: bool =
-            tx.query_one("SELECT EXISTS (SELECT 1 FROM member WHERE space_id = $1 AND account_id = $2)", &[&space, &a.account_id]).await?.get(0);
+        let theirs: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM member m WHERE m.space_id = $1 AND m.account_id = $2 AND (m.role = 'owner'
+                   OR EXISTS (SELECT 1 FROM project_access pa WHERE pa.project_id = $3 AND pa.account_id = m.account_id AND pa.space_id = m.space_id)))",
+                &[&space, &a.account_id, &shown],
+            )
+            .await?
+            .get(0);
         if a.on && !theirs {
             continue;
         }
@@ -725,9 +833,15 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
         if !["project", "task", "note", "entry"].contains(&kind) {
             continue;
         }
-        let Some(here) = tx.query_opt(&format!("SELECT space_id, changed FROM {kind} WHERE id = $1"), &[&gone.id]).await? else { continue };
+        let shown = match kind {
+            "project" => "id",
+            "task" => TASK_PROJECT,
+            "note" => "project_id",
+            _ => "NULL::BIGINT",
+        };
+        let Some(here) = tx.query_opt(&format!("SELECT space_id, changed, {shown} FROM {kind} WHERE id = $1"), &[&gone.id]).await? else { continue };
         let (space, at): (i64, i64) = (here.get(0), here.get(1));
-        if !is_in(space) || (kind == "entry" && space != me.personal) || at > gone.changed {
+        if !sees(space, here.get(2)) || (kind == "entry" && space != me.personal) || at > gone.changed {
             continue;
         }
         let changed = stamp(gone.changed);
@@ -750,6 +864,7 @@ async fn merge(tx: &Transaction<'_>, me: &Me, spaces: &[In], rows: &Rows, now: i
             .await?;
         }
         if kind == "project" {
+            tx.execute("DELETE FROM project_access WHERE project_id = $1", &[&gone.id]).await?;
             // A task outlives its project, and stays where it is.
             for table in ["task", "note"] {
                 let left: Vec<(i64, i64)> = tx
@@ -780,31 +895,63 @@ fn project_of(row: &tokio_postgres::Row) -> Result<Project, Fail> {
     Ok(Project { id: row.get(0), name: row.get(1), color: row.get(2), space_id: Some(row.get(3)), sprint })
 }
 
-/// What changed in one space after `from`, up to and including `upto`.
-async fn rows_since(tx: &impl GenericClient, space: i64, from: i64, upto: i64, rows: &mut Rows) -> Result<(), Fail> {
+/// What changed in one space after `from`, up to and including `upto`, as
+/// `who` may see it. A task or note that changed into a project they may not
+/// see is sent as gone, stamped just before its change: their device lets go
+/// of its copy, and the row itself still wins if they are given it later.
+async fn rows_since(tx: &impl GenericClient, who: &In, from: i64, upto: i64, rows: &mut Rows) -> Result<(), Fail> {
+    let space = who.id;
     let range: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&space, &from, &upto];
+    let mut hidden = |kind: &str, id: i64, changed: i64| {
+        // Read from the start, the device holds nothing of this space to let go of.
+        if from > 0 {
+            rows.gone.push(Gone { kind: kind.into(), id, changed: changed - 1, space: Some(space) });
+        }
+    };
+    let mut projects = Vec::new();
     for r in tx.query("SELECT id, name, color, space_id, sprint, changed FROM project WHERE space_id = $1 AND seq > $2 AND seq <= $3 ORDER BY id", &range).await? {
-        rows.projects.push(Stamped { row: project_of(&r)?, changed: r.get(5) });
+        if who.sees(Some(r.get(0))) {
+            projects.push(Stamped { row: project_of(&r)?, changed: r.get(5) });
+        }
     }
-    for r in tx.query(&format!("SELECT {TASK} FROM task WHERE space_id = $1 AND seq > $2 AND seq <= $3 ORDER BY id"), &range).await? {
+    let mut tasks = Vec::new();
+    for r in tx.query(&format!("SELECT {TASK}, {TASK_PROJECT} FROM task WHERE space_id = $1 AND seq > $2 AND seq <= $3 ORDER BY id"), &range).await? {
         let (row, changed) = task_of(&r);
-        rows.tasks.push(Stamped { row, changed });
+        if who.sees(r.get(14)) {
+            tasks.push(Stamped { row, changed });
+        } else {
+            hidden("task", row.id, changed);
+        }
     }
+    let mut notes = Vec::new();
     for r in tx.query(&format!("SELECT {NOTE} FROM note WHERE space_id = $1 AND seq > $2 AND seq <= $3 ORDER BY id"), &range).await? {
         let (row, changed) = note_of(&r);
-        rows.notes.push(Stamped { row, changed });
+        if who.sees(row.project_id) {
+            notes.push(Stamped { row, changed });
+        } else {
+            hidden("note", row.id, changed);
+        }
     }
+    rows.projects.extend(projects);
+    rows.tasks.extend(tasks);
+    rows.notes.extend(notes);
     for r in tx.query(&format!("SELECT {ENTRY} FROM entry WHERE space_id = $1 AND seq > $2 AND seq <= $3 ORDER BY id"), &range).await? {
         let (row, changed) = entry_of(&r);
         rows.entries.push(Stamped { row, changed });
     }
     for r in tx
         .query(
-            "SELECT task_id, account_id, is_on, space_id, changed FROM task_assignee WHERE space_id = $1 AND seq > $2 AND seq <= $3 ORDER BY task_id, account_id",
+            &format!(
+                "SELECT task_id, account_id, is_on, space_id, changed, (SELECT {TASK_PROJECT} FROM task WHERE task.id = task_assignee.task_id)
+                 FROM task_assignee WHERE space_id = $1 AND seq > $2 AND seq <= $3 ORDER BY task_id, account_id"
+            ),
             &range,
         )
         .await?
     {
+        if !who.sees(r.get(5)) {
+            continue;
+        }
         rows.assignees.push(Stamped { row: Assignee { task_id: r.get(0), account_id: r.get(1), on: r.get(2), space_id: Some(r.get(3)) }, changed: r.get(4) });
     }
     for r in tx.query("SELECT kind, id, changed FROM tombstone WHERE space_id = $1 AND seq > $2 AND seq <= $3 ORDER BY kind, id", &range).await? {
@@ -994,7 +1141,13 @@ impl Db {
             // Read further than the space has counted: it is not the space
             // the device read (an account deleted and made again). From the start.
             let from = if from > at { 0 } else { from };
-            rows_since(&tx, space.id, from, at, &mut rows).await?;
+            // What they may see changed since the device read: it is not
+            // told of the space this time, so it lets go of all of it, and
+            // reads it again from the start next time (see the plan, 3).
+            if from > 0 && from < space.access_seq {
+                continue;
+            }
+            rows_since(&tx, space, from, at, &mut rows).await?;
             if space.id == me.personal {
                 own = at;
             }
@@ -1014,8 +1167,9 @@ impl Db {
         let client = account_snapshot(&mut connection, me).await?;
         let spaces = spaces_of(&client, &me.id).await?;
         let ids: Vec<i64> = spaces.iter().map(|s| s.id).collect();
+        let (whole, given) = reach(&spaces);
         let projects = client
-            .query("SELECT id, name, color, space_id, sprint FROM project WHERE space_id = ANY($1) ORDER BY id", &[&ids])
+            .query("SELECT id, name, color, space_id, sprint FROM project WHERE space_id = ANY($1) AND (space_id = ANY($2) OR id = ANY($3)) ORDER BY id", &[&ids, &whole, &given])
             .await?
             .iter()
             .map(project_of)
@@ -1023,10 +1177,10 @@ impl Db {
         let mut tasks: Vec<Task> = client
             .query(
                 &format!(
-                    "SELECT {TASK} FROM task WHERE space_id = ANY($1) AND (done_day IS NULL OR done_day = $2
-                       OR parent_id IN (SELECT id FROM task WHERE done_day IS NULL AND space_id = ANY($1))) ORDER BY id"
+                    "SELECT {TASK} FROM task WHERE space_id = ANY($1) AND (space_id = ANY($3) OR {TASK_PROJECT} = ANY($4))
+                       AND (done_day IS NULL OR done_day = $2 OR parent_id IN (SELECT id FROM task WHERE done_day IS NULL AND space_id = ANY($1))) ORDER BY id"
                 ),
-                &[&ids, &today],
+                &[&ids, &today, &whole, &given],
             )
             .await?
             .iter()
@@ -1098,9 +1252,14 @@ impl Db {
     pub async fn notes(&self, me: &Me) -> Result<Vec<Note>, Fail> {
         let mut connection = self.pool.get().await?;
         let client = account_snapshot(&mut connection, me).await?;
-        let ids: Vec<i64> = spaces_of(&client, &me.id).await?.iter().map(|s| s.id).collect();
+        let spaces = spaces_of(&client, &me.id).await?;
+        let ids: Vec<i64> = spaces.iter().map(|s| s.id).collect();
+        let (whole, given) = reach(&spaces);
         Ok(client
-            .query(&format!("SELECT {NOTE} FROM note WHERE space_id = ANY($1) ORDER BY updated_at DESC, id DESC"), &[&ids])
+            .query(
+                &format!("SELECT {NOTE} FROM note WHERE space_id = ANY($1) AND (space_id = ANY($2) OR project_id = ANY($3)) ORDER BY updated_at DESC, id DESC"),
+                &[&ids, &whole, &given],
+            )
             .await?
             .iter()
             .map(|r| note_of(r).0)
@@ -1157,11 +1316,16 @@ impl Db {
     pub async fn finished(&self, me: &Me, limit: i64) -> Result<Vec<Task>, Fail> {
         let mut connection = self.pool.get().await?;
         let client = account_snapshot(&mut connection, me).await?;
-        let ids: Vec<i64> = spaces_of(&client, &me.id).await?.iter().map(|s| s.id).collect();
+        let spaces = spaces_of(&client, &me.id).await?;
+        let ids: Vec<i64> = spaces.iter().map(|s| s.id).collect();
+        let (whole, given) = reach(&spaces);
         Ok(client
             .query(
-                &format!("SELECT {TASK} FROM task WHERE space_id = ANY($1) AND done_day IS NOT NULL AND parent_id IS NULL ORDER BY done_day DESC, id DESC LIMIT $2"),
-                &[&ids, &limit],
+                &format!(
+                    "SELECT {TASK} FROM task WHERE space_id = ANY($1) AND (space_id = ANY($3) OR project_id = ANY($4))
+                       AND done_day IS NOT NULL AND parent_id IS NULL ORDER BY done_day DESC, id DESC LIMIT $2"
+                ),
+                &[&ids, &limit, &whole, &given],
             )
             .await?
             .iter()
@@ -1421,6 +1585,7 @@ impl Db {
 
     async fn drop_member(tx: &Transaction<'_>, space: i64, account: &str) -> Result<(), Fail> {
         tx.execute("DELETE FROM member WHERE space_id = $1 AND account_id = $2", &[&space, &account]).await?;
+        tx.execute("DELETE FROM project_access WHERE space_id = $1 AND account_id = $2", &[&space, &account]).await?;
         // Taken off every task there, so nobody waits on someone who has gone.
         let on: Vec<i64> = tx
             .query("SELECT task_id FROM task_assignee WHERE space_id = $1 AND account_id = $2 AND is_on", &[&space, &account])
@@ -1463,7 +1628,11 @@ impl Db {
         let mut client = self.pool.get().await?;
         let tx = account_write(&mut client, me).await?;
         if Self::workspace_role(&tx, me, space).await? == "owner" {
-            return invalid("You own this workspace. Delete it, or ask to be removed once someone else owns it.");
+            tx.execute("SELECT id FROM space WHERE id = $1 FOR UPDATE", &[&space]).await?;
+            let owners: i64 = tx.query_one("SELECT count(*) FROM member WHERE space_id = $1 AND role = 'owner'", &[&space]).await?.get(0);
+            if owners <= 1 {
+                return invalid("You own this workspace. Delete it, or make someone else an owner first.");
+            }
         }
         Self::drop_member(&tx, space, &me.id).await?;
         tx.commit().await?;
@@ -1488,6 +1657,7 @@ impl Db {
         if source.kind == "workspace" && source.role != "owner" {
             return invalid("Only the workspace's owner can move a project out of it.");
         }
+        let mover_limited = target.sees.is_some();
         lock(&tx, &spaces).await?;
         if !spaces_of(&tx, &me.id).await?.iter().any(|s| s.id == to) {
             return Err(Fail::NotFound);
@@ -1511,7 +1681,119 @@ impl Db {
         for note in notes {
             rehome_note(&tx, note, from, to, at).await?;
         }
+        // Who may see it was a matter of the space it left. Those who lose it
+        // have its rows taken off their devices by the tombstones left behind.
+        tx.execute("DELETE FROM project_access WHERE project_id = $1", &[&project]).await?;
+        if mover_limited {
+            tx.execute("INSERT INTO project_access (space_id, project_id, account_id) VALUES ($1, $2, $3)", &[&to, &project, &me.id]).await?;
+        }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Gives a member a workspace project to see and change, or takes it
+    /// away. Owners only; an owner sees every project already.
+    pub async fn set_access(&self, me: &Me, space: i64, account: &str, project: i64, on: bool) -> Result<(), Fail> {
+        let mut client = self.pool.get().await?;
+        let tx = account_write(&mut client, me).await?;
+        if Self::workspace_role(&tx, me, space).await? != "owner" {
+            return invalid("Only the workspace's owners can choose who sees its projects.");
+        }
+        let role: String = tx
+            .query_opt("SELECT role FROM member WHERE space_id = $1 AND account_id = $2", &[&space, &account])
+            .await?
+            .ok_or(Fail::NotFound)?
+            .get(0);
+        if role == "owner" {
+            return invalid("Owners see every project.");
+        }
+        let inside: bool = tx.query_one("SELECT EXISTS (SELECT 1 FROM project WHERE id = $1 AND space_id = $2)", &[&project, &space]).await?.get(0);
+        if !inside {
+            return Err(Fail::NotFound);
+        }
+        // The space's lock, as for any write in it: the counter and the rows agree.
+        tx.execute("SELECT id FROM space WHERE id = $1 FOR UPDATE", &[&space]).await?;
+        let changed = if on {
+            tx.execute(
+                "INSERT INTO project_access (space_id, project_id, account_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                &[&space, &project, &account],
+            )
+            .await?
+        } else {
+            tx.execute("DELETE FROM project_access WHERE project_id = $1 AND account_id = $2", &[&project, &account]).await?
+        };
+        if changed == 0 {
+            return Ok(());
+        }
+        if !on {
+            // Taken off its tasks, as when someone leaves: nobody waits on
+            // someone who can no longer see the task.
+            let on_tasks: Vec<i64> = tx
+                .query(
+                    &format!(
+                        "SELECT a.task_id FROM task_assignee a JOIN task ON task.id = a.task_id
+                         WHERE a.space_id = $1 AND a.account_id = $2 AND a.is_on AND {TASK_PROJECT} = $3"
+                    ),
+                    &[&space, &account, &project],
+                )
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            let now = now_ms();
+            for task in on_tasks {
+                let seq = bump(&tx, space).await?;
+                tx.execute(
+                    "UPDATE task_assignee SET is_on = false, changed = greatest(changed + 1, $3), seq = $4 WHERE task_id = $1 AND account_id = $2",
+                    &[&task, &account, &now, &seq],
+                )
+                .await?;
+            }
+        }
+        Self::access_changed(&tx, space, account).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Makes a member an owner (who sees everything and runs the
+    /// workspace), or an owner a member. Owners only, and never the last one.
+    pub async fn set_role(&self, me: &Me, space: i64, account: &str, role: &str) -> Result<(), Fail> {
+        if role != "owner" && role != "member" {
+            return invalid("A role is owner or member.");
+        }
+        let mut client = self.pool.get().await?;
+        let tx = account_write(&mut client, me).await?;
+        if Self::workspace_role(&tx, me, space).await? != "owner" {
+            return invalid("Only the workspace's owners can change who owns it.");
+        }
+        tx.execute("SELECT id FROM space WHERE id = $1 FOR UPDATE", &[&space]).await?;
+        let was: String = tx
+            .query_opt("SELECT role FROM member WHERE space_id = $1 AND account_id = $2", &[&space, &account])
+            .await?
+            .ok_or(Fail::NotFound)?
+            .get(0);
+        if was == role {
+            return Ok(());
+        }
+        if role == "member" {
+            let owners: i64 = tx.query_one("SELECT count(*) FROM member WHERE space_id = $1 AND role = 'owner'", &[&space]).await?.get(0);
+            if owners <= 1 {
+                return invalid("A workspace needs an owner. Make someone else an owner first.");
+            }
+        }
+        tx.execute("UPDATE member SET role = $3 WHERE space_id = $1 AND account_id = $2", &[&space, &account, &role]).await?;
+        // An owner's view needs no list; a member made from one starts with none.
+        tx.execute("DELETE FROM project_access WHERE space_id = $1 AND account_id = $2", &[&space, &account]).await?;
+        Self::access_changed(&tx, space, account).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// What someone may see in a space changed: their devices let go of the
+    /// space and read it again from the start (see `exchange`).
+    async fn access_changed(tx: &Transaction<'_>, space: i64, account: &str) -> Result<(), Fail> {
+        let seq = bump(tx, space).await?;
+        tx.execute("UPDATE member SET access_seq = $3 WHERE space_id = $1 AND account_id = $2", &[&space, &account, &seq]).await?;
         Ok(())
     }
 
@@ -1559,6 +1841,8 @@ impl Db {
                     Self::drop_member(&tx, space.id, &me.id).await?;
                     if space.role == "owner" {
                         tx.execute("UPDATE member SET role = 'owner' WHERE space_id = $1 AND account_id = $2", &[&space.id, &heir]).await?;
+                        tx.execute("DELETE FROM project_access WHERE space_id = $1 AND account_id = $2", &[&space.id, &heir]).await?;
+                        Self::access_changed(&tx, space.id, &heir).await?;
                         tx.execute("UPDATE space SET owner_id = $2 WHERE id = $1", &[&space.id, &heir]).await?;
                     }
                 }
@@ -1752,7 +2036,8 @@ impl Db {
         let row = client.query_opt(
             "SELECT n.space_id FROM note n JOIN space s ON s.id = n.space_id
              JOIN member m ON m.space_id = s.id JOIN account a ON a.id = m.account_id
-             WHERE n.id = $1 AND s.kind = 'workspace' AND a.id = $2 AND a.session_generation IS NOT DISTINCT FROM $3",
+             WHERE n.id = $1 AND s.kind = 'workspace' AND a.id = $2 AND a.session_generation IS NOT DISTINCT FROM $3
+               AND (m.role = 'owner' OR EXISTS (SELECT 1 FROM project_access pa WHERE pa.project_id = n.project_id AND pa.account_id = a.id AND pa.space_id = s.id))",
             &[&note, &me.id, &me.generation],
         ).await?.ok_or(Fail::NotFound)?;
         Ok(row.get(0))
@@ -1765,6 +2050,7 @@ impl Db {
 /// one made before they had an account shows up at their first sign-in.
 async fn team_in(client: &impl GenericClient, me: &Me, spaces: &[In]) -> Result<Value, Fail> {
     let ids: Vec<i64> = spaces.iter().map(|s| s.id).collect();
+    let (whole, given) = reach(spaces);
     let rows = client.query("SELECT id, kind, name, owner_id FROM space WHERE id = ANY($1)", &[&ids]).await?;
     let info: HashMap<i64, (String, String, String)> = rows.iter().map(|r| (r.get(0), (r.get(1), r.get(2), r.get(3)))).collect();
     let people = client
@@ -1781,13 +2067,26 @@ async fn team_in(client: &impl GenericClient, me: &Me, spaces: &[In]) -> Result<
             &[&ids, &now],
         )
         .await?;
+    let grants = client.query("SELECT space_id, account_id, project_id FROM project_access WHERE space_id = ANY($1) ORDER BY project_id", &[&ids]).await?;
     let mut list = Vec::new();
     for s in spaces {
         let (kind, name, owner) = info.get(&s.id).cloned().unwrap_or_default();
         let members: Vec<Value> = people
             .iter()
             .filter(|p| p.get::<_, i64>(0) == s.id)
-            .map(|p| json!({ "id": p.get::<_, String>(1), "name": p.get::<_, String>(2), "email": p.get::<_, String>(3), "picture": p.get::<_, String>(4), "role": p.get::<_, String>(5) }))
+            .map(|p| {
+                let (id, role): (String, String) = (p.get(1), p.get(5));
+                // Which projects each member may see (an owner: all, null),
+                // as far as the reader may see those projects themselves.
+                let projects = (kind == "workspace" && role != "owner").then(|| {
+                    grants
+                        .iter()
+                        .filter(|g| g.get::<_, i64>(0) == s.id && g.get::<_, String>(1) == id && s.sees(Some(g.get(2))))
+                        .map(|g| g.get::<_, i64>(2))
+                        .collect::<Vec<_>>()
+                });
+                json!({ "id": id, "name": p.get::<_, String>(2), "email": p.get::<_, String>(3), "picture": p.get::<_, String>(4), "role": role, "projects": projects })
+            })
             .collect();
         let invites: Vec<Value> = waiting
             .iter()
@@ -1817,10 +2116,11 @@ async fn team_in(client: &impl GenericClient, me: &Me, spaces: &[In]) -> Result<
         .query(
             "SELECT n.id, n.kind, n.space_id, s.name, n.task_id, t.title, a.id, a.name, a.picture, n.created, n.read_at IS NOT NULL, t.project_id
              FROM notification n LEFT JOIN space s ON s.id = n.space_id LEFT JOIN task t ON t.id = n.task_id AND t.space_id = ANY($2)
+               AND (t.space_id = ANY($3) OR coalesce(t.project_id, (SELECT p.project_id FROM task p WHERE p.id = t.parent_id)) = ANY($4))
              LEFT JOIN account a ON a.id = n.by_account
              WHERE n.account_id = $1 ORDER BY n.created DESC LIMIT 50",
-            // A task that has left the reader's spaces is named by nothing.
-            &[&me.id, &ids],
+            // A task that has left what the reader may see is named by nothing.
+            &[&me.id, &ids, &whole, &given],
         )
         .await?
     {
@@ -1986,6 +2286,11 @@ mod tests {
         (julius, geart)
     }
 
+    /// Julius gives Geart one of Hop's projects to see.
+    async fn give(db: &Db, julius: &Me, space: i64, geart: &Me, project: i64) {
+        db.set_access(julius, space, &geart.id, project, true).await.unwrap();
+    }
+
     /// Julius makes Hop and Geart joins it through the invite in his bell.
     async fn hop(db: &Db, julius: &Me, geart: &Me) -> i64 {
         let space = db.create_workspace(julius, "  Hop ").await.unwrap();
@@ -2088,6 +2393,7 @@ mod tests {
         round(&mac, &db, &julius).await;
         let space = hop(&db, &julius, &geart).await;
         db.move_project(&julius, launch, space).await.unwrap();
+        give(&db, &julius, space, &geart, launch).await;
 
         round(&phone, &db, &geart).await;
         assert_eq!(titles(&phone), vec!["Batteries", "Order equipment"], "Geart sees Hop's tasks and none of Julius's own");
@@ -2171,6 +2477,7 @@ mod tests {
             c.tasks.push(Task { project_id: Some(p), ..task(p + 1, "Open the bank account") });
         });
         round(&mac, &db, &julius).await;
+        give(&db, &julius, space, &geart, p).await;
         round(&phone, &db, &geart).await;
         // Both, offline, put someone on the same task.
         change(&mac, |c| c.assign.push(Assign { task_id: p + 1, account_id: geart.id.clone(), on: true }));
@@ -2209,8 +2516,10 @@ mod tests {
         change(&mac, |c| {
             c.projects.push(Project { id: p, name: "Launch".into(), color: 3, space_id: Some(space), sprint: None });
             c.tasks.push(Task { project_id: Some(p), ..task(p + 1, "Ship it") });
-            c.assign.push(Assign { task_id: p + 1, account_id: geart.id.clone(), on: true });
         });
+        round(&mac, &db, &julius).await;
+        give(&db, &julius, space, &geart, p).await;
+        change(&mac, |c| c.assign.push(Assign { task_id: p + 1, account_id: geart.id.clone(), on: true }));
         round(&mac, &db, &julius).await;
         round(&phone, &db, &geart).await;
         assert_eq!(titles(&phone), vec!["Ship it"]);
@@ -2237,8 +2546,10 @@ mod tests {
             c.projects.push(Project { id: p, name: "Launch".into(), color: 3, space_id: Some(space), sprint: None });
             c.tasks.push(Task { project_id: Some(p), ..task(p + 1, "Ship it") });
             c.tasks.push(Task { project_id: Some(p), parent_id: Some(p + 1), ..task(p + 2, "Part") });
-            c.assign.push(Assign { task_id: p + 1, account_id: geart.id.clone(), on: true });
         });
+        round(&mac, &db, &julius).await;
+        give(&db, &julius, space, &geart, p).await;
+        change(&mac, |c| c.assign.push(Assign { task_id: p + 1, account_id: geart.id.clone(), on: true }));
         round(&mac, &db, &julius).await;
         round(&phone, &db, &geart).await;
         change(&phone, |c| c.tasks.push(Task { project_id: Some(p), ..task(p + 1, "Late edit") }));
@@ -2266,17 +2577,25 @@ mod tests {
             c.tasks.push(Task { parent_id: Some(p + 1), ..task(p + 2, "Its part") });
         });
         round(&mac, &db, &julius).await;
+        give(&db, &julius, space, &geart, p).await;
         round(&phone, &db, &geart).await;
         assert!(titles(&phone).is_empty());
         change(&mac, |c| c.tasks.push(Task { project_id: Some(p), ..task(p + 1, "From my inbox") }));
         round(&mac, &db, &julius).await;
         round(&phone, &db, &geart).await;
         assert_eq!(titles(&phone), vec!["From my inbox", "Its part"]);
-        // A task with no project in a workspace stays in it.
+        // A member taking a workspace task out of its project would no
+        // longer see it (outside a project is owners' only): it keeps its project.
         change(&phone, |c| c.tasks.push(task(p + 1, "From my inbox")));
         round(&phone, &db, &geart).await;
         round(&mac, &db, &julius).await;
-        assert!(db.state(&geart, TODAY).await.unwrap().tasks.iter().any(|t| t.id == p + 1 && t.project_id.is_none()));
+        assert!(db.state(&geart, TODAY).await.unwrap().tasks.iter().any(|t| t.id == p + 1 && t.project_id == Some(p)));
+        // An owner's stays in the workspace, out of every project, seen by owners only.
+        change(&mac, |c| c.tasks.push(task(p + 1, "From my inbox")));
+        round(&mac, &db, &julius).await;
+        assert!(db.state(&julius, TODAY).await.unwrap().tasks.iter().any(|t| t.id == p + 1 && t.project_id.is_none() && t.space_id == Some(space)));
+        round(&phone, &db, &geart).await;
+        assert!(titles(&phone).is_empty(), "{:?}", titles(&phone));
     }
 
     #[tokio::test]
@@ -2292,6 +2611,7 @@ mod tests {
             c.tasks.push(Task { project_id: Some(p), ..task(p + 2, "Geart's goal") });
         });
         round(&mac, &db, &julius).await;
+        give(&db, &julius, space, &geart, p).await;
         round(&phone, &db, &geart).await;
         change(&phone, |c| c.tasks.push(Task { project_id: Some(p), goal_day: Some(TODAY.into()), goal_by: Some(geart.id.clone()), ..task(p + 2, "Geart's goal") }));
         round(&phone, &db, &geart).await;
@@ -2464,6 +2784,7 @@ mod tests {
             c.tasks.push(Task { project_id: Some(p), parent_id: Some(p + 2), ..task(p + 3, "Child") });
         });
         round(&mac, &db, &julius).await;
+        give(&db, &julius, space, &geart, p + 1).await;
         // Only the task is sent with its new project, as the window does.
         db.sync(&julius, Change { tasks: vec![Task { project_id: Some(p + 1), ..task(p + 2, "Parent") }], ..Default::default() }).await.unwrap();
         let child = db.state(&geart, TODAY).await.unwrap().tasks.into_iter().find(|t| t.id == p + 3).unwrap();
@@ -2516,6 +2837,7 @@ mod tests {
             c.tasks.push(Task { project_id: Some(p), ..task(p + 1, "Hop's") });
         });
         round(&mac, &db, &julius).await;
+        give(&db, &julius, space, &geart, p).await;
         round(&phone, &db, &geart).await;
         // Geart puts it under a project of his own.
         let mine = next(&phone);
@@ -2543,6 +2865,152 @@ mod tests {
         assert!(titles(&phone).iter().all(|t| !t.starts_with("Hop's")));
     }
 
+    // Project access (docs/plans/2026-12-01-project-access.md).
+
+    #[tokio::test]
+    async fn a_member_sees_only_the_projects_given_and_loses_them_when_taken() {
+        let db = testing::db().await;
+        let (julius, geart) = people(&db).await;
+        let space = hop(&db, &julius, &geart).await;
+        let (mac, phone) = (device(), device());
+        let p = next(&mac);
+        change(&mac, |c| {
+            c.projects.push(Project { id: p, name: "Launch".into(), color: 3, space_id: Some(space), sprint: None });
+            c.projects.push(Project { id: p + 1, name: "Payroll".into(), color: 1, space_id: Some(space), sprint: None });
+            c.tasks.push(Task { project_id: Some(p), ..task(p + 2, "Ship it") });
+            c.tasks.push(Task { project_id: Some(p), parent_id: Some(p + 2), ..task(p + 5, "Its part") });
+            c.tasks.push(Task { project_id: Some(p + 1), ..task(p + 3, "Salaries") });
+            c.tasks.push(Task { project_id: Some(p + 1), ..task(p + 4, "Hop, no project") });
+        });
+        round(&mac, &db, &julius).await;
+        // Taken out of its project by an owner, it stays in Hop.
+        change(&mac, |c| c.tasks.push(task(p + 4, "Hop, no project")));
+        db.save_note(&julius, SaveNote { id: None, text: "Salary bands".into(), updated_at: 1, project_id: Some(p + 1), folder: None, space_id: None }).await.unwrap();
+        round(&mac, &db, &julius).await;
+        // Nothing until given.
+        round(&phone, &db, &geart).await;
+        assert!(titles(&phone).is_empty() && phone.state(TODAY).unwrap().projects.is_empty());
+        assert!(db.state(&geart, TODAY).await.unwrap().tasks.is_empty());
+        // Given Launch: the device lets go of Hop once, then reads it whole.
+        give(&db, &julius, space, &geart, p).await;
+        round(&phone, &db, &geart).await;
+        round(&phone, &db, &geart).await;
+        assert_eq!(titles(&phone), vec!["Its part", "Ship it"]);
+        let web = db.state(&geart, TODAY).await.unwrap();
+        assert_eq!(web.projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["Launch"]);
+        assert_eq!(web.tasks.len(), 2);
+        assert!(db.notes(&geart).await.unwrap().is_empty(), "Payroll's note stays hidden");
+        // Writing, deleting or assigning in what he cannot see does nothing.
+        db.sync(&geart, Change { tasks: vec![Task { project_id: Some(p + 1), ..task(p + 3, "Hacked") }], ..Default::default() }).await.unwrap();
+        db.sync(&geart, Change { tasks: vec![Task { project_id: Some(p + 1), ..task(p + 2, "Moved away") }], ..Default::default() }).await.unwrap();
+        db.sync(&geart, Change { delete_tasks: vec![p + 3, p + 4], delete_projects: vec![p + 1], ..Default::default() }).await.unwrap();
+        db.sync(&geart, Change { assign: vec![Assign { task_id: p + 3, account_id: geart.id.clone(), on: true }], ..Default::default() }).await.unwrap();
+        let all = db.state(&julius, TODAY).await.unwrap();
+        let title = |id: i64| all.tasks.iter().find(|t| t.id == id).map(|t| t.title.clone());
+        assert_eq!((title(p + 2), title(p + 3), title(p + 4)), (Some("Ship it".into()), Some("Salaries".into()), Some("Hop, no project".into())));
+        assert_eq!(all.projects.len(), 2);
+        assert!(all.tasks.iter().all(|t| t.assignees.is_empty()));
+        // Julius cannot put Geart on Payroll's tasks either; on Launch's he can.
+        change(&mac, |c| {
+            c.assign.push(Assign { task_id: p + 3, account_id: geart.id.clone(), on: true });
+            c.assign.push(Assign { task_id: p + 2, account_id: geart.id.clone(), on: true });
+        });
+        round(&mac, &db, &julius).await;
+        let all = db.state(&julius, TODAY).await.unwrap();
+        let on = |id: i64| all.tasks.iter().find(|t| t.id == id).unwrap().assignees.clone();
+        assert_eq!((on(p + 2), on(p + 3)), (vec![geart.id.clone()], vec![]));
+        // Only owners give.
+        assert!(matches!(db.set_access(&geart, space, &geart.id, p + 1, true).await, Err(Fail::Invalid(_))));
+        // A task moved into Payroll leaves his phone; the rest stays.
+        change(&mac, |c| c.tasks.push(Task { project_id: Some(p + 1), ..task(p + 2, "Ship it") }));
+        round(&mac, &db, &julius).await;
+        round(&phone, &db, &geart).await;
+        assert!(!titles(&phone).contains(&"Ship it".to_string()), "{:?}", titles(&phone));
+        change(&mac, |c| c.tasks.push(Task { project_id: Some(p), ..task(p + 2, "Ship it") }));
+        round(&mac, &db, &julius).await;
+        round(&phone, &db, &geart).await;
+        assert!(titles(&phone).contains(&"Ship it".to_string()), "it comes back when it is back in Launch");
+        // Taken away: gone from his phone, and he is off its tasks.
+        db.set_access(&julius, space, &geart.id, p, false).await.unwrap();
+        round(&phone, &db, &geart).await;
+        round(&phone, &db, &geart).await;
+        assert!(titles(&phone).is_empty() && phone.state(TODAY).unwrap().projects.is_empty(), "{:?}", titles(&phone));
+        assert!(db.state(&julius, TODAY).await.unwrap().tasks.iter().all(|t| t.assignees.is_empty()));
+        let bell = db.team(&geart).await.unwrap();
+        assert!(!bell["notifications"].to_string().contains("Ship it"), "the bell names no task he cannot see");
+    }
+
+    #[tokio::test]
+    async fn a_member_s_own_project_is_theirs_and_an_owner_sees_everything() {
+        let db = testing::db().await;
+        let (julius, geart) = people(&db).await;
+        let space = hop(&db, &julius, &geart).await;
+        let (mac, phone) = (device(), device());
+        // Geart makes a project in Hop with a task in it, in one go.
+        let g = next(&phone);
+        change(&phone, |c| {
+            c.projects.push(Project { id: g, name: "Sales".into(), color: 2, space_id: Some(space), sprint: None });
+            c.tasks.push(Task { project_id: Some(g), ..task(g + 1, "Call Mercury") });
+        });
+        let reply = round(&phone, &db, &geart).await;
+        assert!(reply.refused.is_empty(), "{:?}", reply.refused);
+        round(&mac, &db, &julius).await;
+        assert_eq!(titles(&mac), vec!["Call Mercury"], "owners see what members make");
+        let team = db.team(&julius).await.unwrap();
+        let hop = team["spaces"].as_array().unwrap().iter().find(|s| s["id"] == space).unwrap().clone();
+        let member = hop["members"].as_array().unwrap().iter().find(|m| m["id"] == geart.id.as_str()).unwrap().clone();
+        assert_eq!(member["projects"], json!([g]));
+        // Julius's own Hop project and a Hop task outside any project.
+        let p = next(&mac);
+        change(&mac, |c| {
+            c.projects.push(Project { id: p, name: "Board".into(), color: 3, space_id: Some(space), sprint: None });
+            c.tasks.push(Task { project_id: Some(p), ..task(p + 1, "Hop, no project") });
+        });
+        round(&mac, &db, &julius).await;
+        change(&mac, |c| c.tasks.push(task(p + 1, "Hop, no project")));
+        round(&mac, &db, &julius).await;
+        round(&phone, &db, &geart).await;
+        assert_eq!(titles(&phone), vec!["Call Mercury"]);
+        // Made an owner, Geart sees everything, and Julius can leave it to him.
+        assert!(matches!(db.set_role(&geart, space, &geart.id, "owner").await, Err(Fail::Invalid(_))), "a member cannot make himself owner");
+        assert!(matches!(db.set_role(&julius, space, &julius.id, "member").await, Err(Fail::Invalid(_))), "never the last owner");
+        db.set_role(&julius, space, &geart.id, "owner").await.unwrap();
+        round(&phone, &db, &geart).await;
+        round(&phone, &db, &geart).await;
+        assert_eq!(titles(&phone), vec!["Call Mercury", "Hop, no project"]);
+        assert_eq!(phone.state(TODAY).unwrap().projects.len(), 2);
+        db.leave(&julius, space).await.unwrap();
+        assert_eq!(db.state(&geart, TODAY).await.unwrap().tasks.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn members_before_project_access_start_with_nothing_and_their_devices_let_go() {
+        let db = testing::db().await;
+        let (julius, geart) = people(&db).await;
+        let space = hop(&db, &julius, &geart).await;
+        let (mac, phone) = (device(), device());
+        let p = next(&mac);
+        change(&mac, |c| {
+            c.projects.push(Project { id: p, name: "Launch".into(), color: 3, space_id: Some(space), sprint: None });
+            c.tasks.push(Task { project_id: Some(p), ..task(p + 1, "Ship it") });
+        });
+        round(&mac, &db, &julius).await;
+        // As before this change: Geart's phone holds all of Hop.
+        give(&db, &julius, space, &geart, p).await;
+        round(&phone, &db, &geart).await;
+        round(&phone, &db, &geart).await;
+        assert_eq!(titles(&phone), vec!["Ship it"]);
+        // The server starts on a database from before project access.
+        let client = db.pool.get().await.unwrap();
+        client.batch_execute("ALTER TABLE member DROP COLUMN access_seq; DROP TABLE project_access;").await.unwrap();
+        client.batch_execute(SCHEMA).await.unwrap();
+        round(&phone, &db, &geart).await;
+        round(&phone, &db, &geart).await;
+        assert!(titles(&phone).is_empty(), "{:?}", titles(&phone));
+        round(&mac, &db, &julius).await;
+        assert_eq!(titles(&mac), vec!["Ship it"], "the owner keeps everything");
+    }
+
     #[tokio::test]
     async fn rows_a_device_made_learn_their_space_so_leaving_drops_them() {
         let db = testing::db().await;
@@ -2552,6 +3020,7 @@ mod tests {
         let p = next(&mac);
         change(&mac, |c| c.projects.push(Project { id: p, name: "Launch".into(), color: 3, space_id: Some(space), sprint: None }));
         round(&mac, &db, &julius).await;
+        give(&db, &julius, space, &geart, p).await;
         round(&phone, &db, &geart).await;
         // Geart adds a task to Hop's project on his phone: it has no space there yet.
         let t = next(&phone);
@@ -2693,6 +3162,7 @@ mod tests {
         });
         as_app(&mac, &db, &julius, false).await.unwrap();
         db.move_project(&julius, launch, space).await.unwrap();
+        give(&db, &julius, space, &geart, launch).await;
         for deleted in [false, true] {
             let phone = device();
             let own = next(&phone);
@@ -2753,6 +3223,7 @@ mod tests {
         });
         as_app(&mac, db, &julius, false).await.unwrap();
         db.move_project(&julius, launch, space).await.unwrap();
+        give(db, &julius, space, &geart, launch).await;
         let phone = device();
         as_app(&phone, db, &geart, false).await.unwrap();
         (julius, geart, space, phone)

@@ -277,6 +277,10 @@ export const workspaceCalls = {
   removeMember: (space: number, account: string) => post<unknown>('/api/workspaces/remove', { space, account }),
   leave: (space: number) => post<unknown>('/api/workspaces/leave', { space }),
   moveProject: (project: number, space: number) => post<unknown>('/api/projects/move', { project, space }),
+  // Owners only: give a member a project to see, or take it away.
+  setAccess: (space: number, account: string, project: number, on: boolean) =>
+    post<unknown>('/api/workspaces/access', { space, account, project, on }),
+  setRole: (space: number, account: string, role: 'owner' | 'member') => post<unknown>('/api/workspaces/role', { space, account, role }),
   read: () => post<unknown>('/api/notifications/read', {}),
 }
 

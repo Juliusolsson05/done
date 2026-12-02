@@ -82,7 +82,7 @@ describe('workspaces', () => {
   it('names who gains a project moved in, counting its open tasks', () => {
     expect(moveWords(data, team, 1, 77, '1001')).toMatchObject({
       title: 'Move “done” to Hop?',
-      body: 'Geart will see and change it, with its 1 open task and its notes. Your time sheet stays yours.',
+      body: 'Only you will see it, with its 1 open task and its notes. Your time sheet stays yours. Members see it once it is shared with them on Hop’s page.',
       action: 'Move to Hop',
     })
   })
@@ -92,5 +92,17 @@ describe('workspaces', () => {
     expect(words?.body).toBe('Geart loses access to it, its 1 open task and its notes. Anyone assigned is taken off. You can move it back any time.')
     expect(words?.people.map((p) => p.id)).toEqual(['1002'])
     expect(moveWords(data, team, 99, 77, '1001')).toBeNull()
+  })
+
+  it('names the owners as who gains a project moved in, and leaves out members not given it', () => {
+    const geartOwns: Team = { ...team, spaces: team.spaces.map((s) => (s.id === 77 ? { ...s, members: s.members.map((m) => ({ ...m, role: 'owner' as const })) } : s)) }
+    expect(moveWords(data, geartOwns, 1, 77, '1001')?.body).toBe('Geart will see and change it, with its 1 open task and its notes. Your time sheet stays yours.')
+    const notGiven: Team = {
+      ...team,
+      spaces: team.spaces.map((s) => (s.id === 77 ? { ...s, members: s.members.map((m) => (m.role === 'member' ? { ...m, projects: [] } : m)) } : s)),
+    }
+    expect(moveWords(data, notGiven, 2, 11, '1001')?.body).toBe(
+      'Nobody else loses access to it, its 1 open task and its notes. Anyone assigned is taken off. You can move it back any time.',
+    )
   })
 })
