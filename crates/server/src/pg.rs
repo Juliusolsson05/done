@@ -130,6 +130,10 @@ CREATE TABLE IF NOT EXISTS notification (
   id BIGINT PRIMARY KEY, account_id TEXT NOT NULL, kind TEXT NOT NULL, space_id BIGINT, task_id BIGINT,
   by_account TEXT NOT NULL DEFAULT '', created BIGINT NOT NULL, read_at BIGINT);
 CREATE INDEX IF NOT EXISTS notification_account ON notification (account_id, created DESC);
+-- An app somebody let in at /oauth/authorize. Its keys hold for as long as its row is here.
+CREATE TABLE IF NOT EXISTS app (
+  id BIGINT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+  name TEXT NOT NULL, created BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS project (
   id BIGINT PRIMARY KEY, space_id BIGINT NOT NULL, name TEXT NOT NULL, color BIGINT NOT NULL DEFAULT 0,
   changed BIGINT NOT NULL, seq BIGINT NOT NULL);
@@ -1059,6 +1063,28 @@ impl Db {
             &[&id, &generation],
         ).await?;
         Ok(row.map(|r| Me { id: id.into(), email: r.get(0), personal: r.get(1), generation }))
+    }
+
+    /// Sent twice by an app that heard no answer, it is still one.
+    pub async fn let_in(&self, account: &str, app: i64, name: &str) -> Result<(), Fail> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO app (id, account_id, name, created) SELECT $1, id, $3, $4 FROM account WHERE id = $2 ON CONFLICT (id) DO NOTHING",
+                &[&app, &account, &name, &now_ms()],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn has_app(&self, account: &str, app: i64) -> Result<bool, Fail> {
+        Ok(self.pool.get().await?.query_opt("SELECT 1 FROM app WHERE id = $1 AND account_id = $2", &[&app, &account]).await?.is_some())
+    }
+
+    pub async fn end_app(&self, me: &Me, app: i64) -> Result<(), Fail> {
+        self.pool.get().await?.execute("DELETE FROM app WHERE id = $1 AND account_id = $2", &[&app, &me.id]).await?;
+        Ok(())
     }
 
     async fn personal_in(&self, tx: &Transaction<'_>, id: &str) -> Result<i64, Fail> {
