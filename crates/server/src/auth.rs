@@ -145,6 +145,10 @@ pub struct Session {
     pub name: String,
     #[serde(default)]
     pub picture: String,
+    /// The app this key was given to (`oauth::tokens`). None for a person's own sign-in, and in
+    /// keys from before apps had a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<i64>,
     /// Seconds since 1970. The cookie's own expiry is only a request to the
     /// browser; this is the one the server holds to.
     pub exp: u64,
@@ -217,12 +221,17 @@ pub async fn signed_in(headers: &HeaderMap, jar: &SignedCookieJar, cloud: &Cloud
 
 impl Session {
     pub async fn account(&self, cloud: &Cloud) -> Result<Option<Me>, Fail> {
+        if let Some(app) = self.app {
+            if !cloud.db.has_app(&self.sub, app).await? {
+                return Ok(None);
+            }
+        }
         cloud.db.session_account(&self.sub, self.generation).await
     }
 
     async fn start(cloud: &Cloud, sub: String, email: String, name: String, picture: String) -> Result<Self, Fail> {
         let me = cloud.db.me(&sub, &email, &name, &picture).await?;
-        Ok(Self { sub, email, name, picture, generation: me.generation, exp: now() + THIRTY_DAYS })
+        Ok(Self { sub, email, name, picture, generation: me.generation, app: None, exp: now() + THIRTY_DAYS })
     }
 }
 
@@ -533,7 +542,10 @@ pub async fn me(State(cloud): State<Cloud>, headers: HeaderMap, jar: SignedCooki
 /// person's deletion always wins. `apple` tells the app what became of Sign
 /// in with Apple: "revoked", "not_revoked", or "none" when no grant was kept
 /// (a non-Apple account, too). Older apps ignore it.
-pub async fn delete_account(State(cloud): State<Cloud>, me: Me, jar: SignedCookieJar, Json(_): Json<serde_json::Value>) -> Response {
+pub async fn delete_account(State(cloud): State<Cloud>, session: Session, me: Me, jar: SignedCookieJar, Json(_): Json<serde_json::Value>) -> Response {
+    if session.app.is_some() {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "Only you can delete your account, in done itself." }))).into_response();
+    }
     let failed = |e: Fail| {
         eprintln!("{e:?}");
         (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Your account could not be deleted. Please try again." }))).into_response()
@@ -678,7 +690,7 @@ pub async fn apple(State(cloud): State<Cloud>, Json(q): Json<AppleSignIn>) -> Re
         Ok(me) => me,
         Err(fail) => return down(fail),
     };
-    let session = Session { sub: id, email: claims.email, name, picture: String::new(), generation: me.generation, exp: now() + THIRTY_DAYS };
+    let session = Session { sub: id, email: claims.email, name, picture: String::new(), generation: me.generation, app: None, exp: now() + THIRTY_DAYS };
     app_session(&config.key, &session)
 }
 

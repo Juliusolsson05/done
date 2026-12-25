@@ -187,6 +187,15 @@ async fn cloud_replicate(State(cloud): State<Cloud>, me: Me, Json(outbox): Json<
     done(cloud.db.exchange(&me, &outbox).await)
 }
 
+/// An app that was let in ends its own access, and nobody else's: which one
+/// it is stands in its key.
+async fn end_app(State(cloud): State<Cloud>, session: auth::Session, me: Me, Json(_): Json<serde_json::Value>) -> Response {
+    let Some(app) = session.app else {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "Only an app you let in can end its access here." }))).into_response();
+    };
+    done(cloud.db.end_app(&me, app).await.map(OK))
+}
+
 async fn cloud_team(State(cloud): State<Cloud>, me: Me) -> Response {
     done(cloud.db.team(&me).await)
 }
@@ -394,6 +403,7 @@ fn cloud(cloud: Cloud) -> Router {
         .route("/api/notes/delete", post(cloud_delete_note))
         .route("/api/replicate", post(cloud_replicate))
         .route("/api/team", get(cloud_team))
+        .route("/api/tools/end", post(end_app))
         .route("/api/workspaces", post(create_workspace))
         .route("/api/workspaces/rename", post(rename_workspace))
         .route("/api/workspaces/delete", post(delete_workspace))
@@ -1442,6 +1452,44 @@ mod tests {
         assert_eq!(signed["account"]["email"], "review@thedone.app");
         let state = b.http.get(format!("{at}/api/state?today=2026-11-18")).bearer_auth(signed["token"].as_str().unwrap()).send().await.unwrap();
         assert_eq!(state.status(), 200);
+    }
+
+    /// What a person's own window can do and an app that was let in cannot, and the other way round.
+    #[tokio::test]
+    async fn an_app_that_was_let_in_ends_its_own_access_and_never_the_account() {
+        let (at, google, _kept) = hosted(19).await;
+        let mut b = Browser::new(&at);
+        google.says(person("2051", "cleo@example.com"));
+        b.sign_in().await;
+        let back = "https://people.example/back";
+        let client: serde_json::Value = b.post("/oauth/register", serde_json::json!({ "redirect_uris": [back], "client_name": "People" })).await.json().await.unwrap();
+        let client_id = client["client_id"].as_str().unwrap().to_string();
+        let verifier = "a-verifier-long-enough-to-be-a-real-pkce-secret-0123456789";
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes()));
+        let mut keys = Vec::new();
+        // Let in twice, as on two servers: each is on its own.
+        for _ in 0..2 {
+            let form = [("client_id", client_id.as_str()), ("redirect_uri", back), ("state", "s1"), ("code_challenge", &challenge), ("code_challenge_method", "S256"), ("response_type", "code"), ("allow", "yes")];
+            let request = b.http.post(format!("{at}/oauth/authorize")).form(&form);
+            let allowed = b.send(request).await;
+            let to = reqwest::Url::parse(allowed.headers()["location"].to_str().unwrap()).unwrap();
+            let code = to.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+            let trade = [("grant_type", "authorization_code"), ("code", &code), ("code_verifier", verifier), ("redirect_uri", back), ("client_id", &client_id)];
+            let tokens: serde_json::Value = b.http.post(format!("{at}/oauth/token")).form(&trade).send().await.unwrap().json().await.unwrap();
+            keys.push((tokens["access_token"].as_str().unwrap().to_string(), tokens["refresh_token"].as_str().unwrap().to_string()));
+        }
+        let http = b.http.clone();
+        let post = |path: &str, key: &str| http.post(format!("{at}{path}")).bearer_auth(key).json(&serde_json::json!({})).send();
+        assert_eq!(state_with(&http, &at, &keys[0].0).await, StatusCode::OK);
+        assert_eq!(post("/api/account/delete", &keys[0].0).await.unwrap().status(), 403);
+        assert_eq!(b.post("/api/tools/end", serde_json::json!({})).await.status(), 403, "a person's own window is no app");
+
+        assert_eq!(post("/api/tools/end", &keys[0].0).await.unwrap().status(), 200);
+        assert_eq!(state_with(&http, &at, &keys[0].0).await, StatusCode::UNAUTHORIZED);
+        let renewed = http.post(format!("{at}/oauth/token")).form(&[("grant_type", "refresh_token"), ("refresh_token", keys[0].1.as_str())]).send().await.unwrap();
+        assert_eq!(renewed.status(), 400);
+        assert_eq!(state_with(&http, &at, &keys[1].0).await, StatusCode::OK, "the other one goes on");
+        assert_eq!(b.get("/api/team").await.status(), 200, "and so does the person");
     }
 
     /// Claude's whole way in: register, sign in to done, allow, trade the code

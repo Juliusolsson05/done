@@ -5,13 +5,14 @@
 //! and allows it. The app then holds the same kind of token the iPhone and
 //! Mac apps hold.
 //!
-//! WHY nothing is stored: like the session, every artefact here is text
+//! WHY so little is stored: like the session, every artefact here is text
 //! signed with the server's key, carrying what it needs. A registered client
 //! is its own redirect addresses, signed; a code is the session, the PKCE
-//! challenge and the address it may go to, signed, for two minutes. No table,
-//! nothing to clean up. The cost: a client cannot be revoked by itself, and a
-//! token lasts until it expires (30 days; a refresh token a year). Signing
-//! out of done in a browser does not end them.
+//! challenge and the address it may go to, signed, for two minutes. The one
+//! thing kept is a row for each app somebody let in (`app` in pg.rs): its keys
+//! hold for as long as the row is there, so an app can end its own access. A
+//! key expires by itself too (30 days; a refresh token a year). Signing out of
+//! done in a browser does not end them.
 
 use axum::{
     extract::{Form, Query, State},
@@ -261,7 +262,9 @@ pub async fn answer(State(cloud): State<Cloud>, jar: SignedCookieJar, Form(form)
         return Redirect::to(back.as_str()).into_response();
     }
     let code = Code {
-        session: Session { exp: now() + THIRTY_DAYS, ..session },
+        // The row itself is only made when the code is traded: a way in that
+        // nobody finishes leaves nothing behind.
+        session: Session { exp: now() + THIRTY_DAYS, app: Some(crate::pg::fresh_id()), ..session },
         challenge: q.ask.code_challenge.clone(),
         redirect_uri: q.ask.redirect_uri.clone(),
         client_id: q.ask.client_id.clone(),
@@ -330,6 +333,12 @@ pub async fn token(State(cloud): State<Cloud>, Form(q): Form<TokenAsk>) -> Respo
             let shown = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(q.code_verifier.as_bytes()));
             if code.exp <= now() || shown != code.challenge || code.redirect_uri != q.redirect_uri || code.client_id != q.client_id {
                 return grant_refused();
+            }
+            if let Some(app) = code.session.app {
+                let name = unwrap::<Client>(key, &code.client_id).map(|c| c.name).unwrap_or_default();
+                if let Err(fail) = cloud.db.let_in(&code.session.sub, app, &name).await {
+                    return auth::down(fail);
+                }
             }
             tokens(&cloud, code.session).await
         }
