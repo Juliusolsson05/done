@@ -78,6 +78,9 @@ export const nativeSafeArea = async (): Promise<[number, number, number, number]
 // the app updates itself once it runs.
 export const WINDOWS_DOWNLOAD = 'https://github.com/Juliusolsson05/done/releases/latest/download/done-windows-x64-setup.exe'
 export const MAC_DOWNLOAD = 'https://github.com/Juliusolsson05/done/releases/download/mac/Done.dmg'
+// The iPhone and iPad app. No country in the address: Apple sends each
+// visitor to their own storefront.
+export const IOS_DOWNLOAD = 'https://apps.apple.com/app/id6840237189'
 
 // An app that has signed in to a hosted account. Looked at once, when the
 // window loads: signing in or out reloads the window, so it cannot go stale.

@@ -19,6 +19,7 @@ It runs on Windows and Mac, keeps everything in one local SQLite file, and needs
 
 - **Windows 10 or 11, x64** — download [done for Windows](https://github.com/Juliusolsson05/done/releases/latest/download/done-windows-x64-setup.exe) and run the installer. It installs for your Windows account and includes the WebView2 runtime for offline setup. Open **done** from Start.
 - **Mac with Apple silicon** — download the [notarized disk image](https://github.com/Juliusolsson05/done/releases/download/mac/Done.dmg) and drag done into Applications.
+- **iPhone and iPad** — get [done on the App Store](https://apps.apple.com/app/id6840237189). It needs iOS or iPadOS 16.4 or later.
 
 A new release is built from `main` every night when there is something new.
 
